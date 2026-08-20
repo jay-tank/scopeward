@@ -1,5 +1,6 @@
 package io.github.jaytank.scopeward.internal;
 
+import java.time.Duration;
 import java.util.concurrent.Callable;
 
 /**
@@ -10,15 +11,33 @@ import java.util.concurrent.Callable;
  */
 public final class Assertions {
 
+    /**
+     * Deadlock guard for the internal {@link Instrumentation#awaitFinished} wait inside
+     * {@link #assertSiblingCancelled}, not part of the ordering guarantee itself — see
+     * the class-level note on timeouts in {@link Instrumentation}.
+     */
+    private static final Duration SIBLING_FINISH_TIMEOUT = Duration.ofSeconds(5);
+
     private Assertions() {}
 
     /**
      * Contract 1 — sibling cancellation: the named sibling subtask must have observed
-     * an interrupt. Callers are expected to have already awaited the sibling's
-     * finish (directly or by having called {@code scope.join()}) so this reads a
-     * settled value, not a racing one.
+     * an interrupt.
+     *
+     * <p>{@code StructuredTaskScope.join()} returning is <b>not</b> sufficient to
+     * guarantee a sibling subtask has finished unwinding: the default shutdown-on-failure
+     * joiner's completion policy stops waiting as soon as any subtask fails, but does not
+     * guarantee every other forked subtask has fully processed its interrupt and run its
+     * {@code catch}/{@code finally} blocks by the time {@code join()} returns. Only
+     * {@code close()} gives that stronger guarantee (see
+     * {@link Instrumentation#isThreadAlive}'s javadoc). To make this assertion safe
+     * regardless of what the caller has already awaited — including being called before
+     * {@code close()}, right after {@code join()} — it internally awaits the sibling's
+     * finish itself (bounded by a deadlock-guard timeout) before checking whether it was
+     * interrupted.
      */
     public static void assertSiblingCancelled(Instrumentation instrumentation, String siblingName) {
+        instrumentation.awaitFinished(siblingName, SIBLING_FINISH_TIMEOUT);
         if (!instrumentation.wasInterrupted(siblingName)) {
             throw new AssertionError(
                     "expected sibling subtask '" + siblingName

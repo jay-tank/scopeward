@@ -72,6 +72,47 @@ join it before returning — that thread is invisible to the scope's
 structure and can genuinely outlive `close()`. `ExampleScenarioTest`
 demonstrates exactly this.
 
+## `join()` vs `close()` — why contract 1 must await the sibling itself
+
+`assertSiblingCancelled` originally assumed the caller had already awaited the
+sibling's finish "directly or by having called `scope.join()`". That
+assumption is wrong, and it produced a real, confirmed flake (~1 in 15-20
+runs) in `ExampleScenarioTest#siblingIsCancelledWhenForkedThroughTheScope`.
+
+`StructuredTaskScope.join()` with the default shutdown-on-failure joiner
+returns as soon as the joiner's completion policy decides to stop waiting —
+i.e. as soon as *any* subtask fails. It does **not** guarantee that every
+other forked subtask has fully finished unwinding (processed its interrupt,
+run its `catch`/`finally` blocks) by the time `join()` returns. Only
+`close()` gives that stronger guarantee (see the note on `isThreadAlive` in
+`Instrumentation`, and contract 3 above).
+
+The library's own documented usage pattern (`Scopeward`'s class-level
+javadoc) calls `assertSiblingCancelled("b")` immediately after
+`assertFailurePropagates(scope::join, ...)`, still inside the
+try-with-resources block, before `close()` runs — exactly the race: on a slow
+scheduling draw, the interrupted sibling's `finally` block (which sets
+`interrupted` before counting down `finished`, see
+`Instrumentation.wrapBlocking`) had not yet run by the time
+`assertSiblingCancelled` read `wasInterrupted`.
+
+The fix: `assertSiblingCancelled` no longer trusts the caller to have awaited
+enough. It now calls `Instrumentation.awaitFinished` on the sibling itself
+(bounded by a 5s deadlock-guard timeout, matching the `awaitStarted`/
+`awaitFinished` convention elsewhere) before checking `wasInterrupted`. This
+blocks on a real `CountDownLatch` — the same one `awaitFinished` uses
+elsewhere — rather than relying on `join()`'s weaker guarantee, removing the
+race by construction. It's safe to call this assertion either before or
+after `close()`.
+
+The general lesson generalizes beyond this one assertion: on
+`StructuredTaskScope`, `join()` answers "has the joiner decided it's done
+waiting", not "has every forked subtask finished running its body". Only
+`close()` answers the latter. Any assertion (or test) that wants "sibling has
+settled" as its precondition needs to either wait on `close()` or await an
+explicit signal (like `Instrumentation`'s latches) — never infer it from
+`join()` alone.
+
 ## `--enable-preview` — the exact working Maven configuration
 
 Structured concurrency (`StructuredTaskScope`) is a preview feature even on
