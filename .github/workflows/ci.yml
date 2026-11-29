@@ -15,5 +15,4 @@ jobs:
           distribution: temurin
           java-version: '25'
       - name: mvn test
-        working-directory: java/scopeward
         run: mvn test
